@@ -10,6 +10,22 @@
 #include <functional>
 #include <tuple>
 
+namespace {
+
+    // host tensor with the fields of LensShutter in order, or empty for a pinhole camera with a global shutter
+    const faster_gs::rasterization::LensShutter* lens_shutter_ptr(const torch::Tensor& lens_shutter) {
+        using faster_gs::rasterization::LensShutter;
+        if (lens_shutter.numel() == 0) return nullptr;
+        TORCH_CHECK(
+            lens_shutter.device().is_cpu() && lens_shutter.scalar_type() == torch::kFloat && lens_shutter.is_contiguous() &&
+            lens_shutter.numel() == faster_gs::rasterization::n_lens_shutter_floats,
+            "lens_shutter must be a contiguous CPU float tensor with ", faster_gs::rasterization::n_lens_shutter_floats, " elements"
+        );
+        return reinterpret_cast<const LensShutter*>(lens_shutter.data_ptr<float>());
+    }
+
+}
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int, int, int>
 faster_gs::rasterization::forward_wrapper(
     const torch::Tensor& means,
@@ -30,7 +46,8 @@ faster_gs::rasterization::forward_wrapper(
     const float center_y,
     const float near_plane,
     const float far_plane,
-    const bool proper_antialiasing)
+    const bool proper_antialiasing,
+    const torch::Tensor& lens_shutter)
 {
     // all optimizable tensors must be passed as contiguous CUDA float tensors
     CHECK_INPUT(config::debug, means, "means");
@@ -89,7 +106,8 @@ faster_gs::rasterization::forward_wrapper(
         center_y,
         near_plane,
         far_plane,
-        proper_antialiasing
+        proper_antialiasing,
+        lens_shutter_ptr(lens_shutter)
     );
 
     return {
@@ -129,6 +147,7 @@ faster_gs::rasterization::backward_wrapper(
     const float near_plane,
     const float far_plane,
     const bool proper_antialiasing,
+    const torch::Tensor& lens_shutter,
     const int n_instances,
     const int n_buckets,
     const int instance_primitive_indices_selector,
@@ -201,7 +220,8 @@ faster_gs::rasterization::backward_wrapper(
         focal_y,
         center_x,
         center_y,
-        proper_antialiasing
+        proper_antialiasing,
+        lens_shutter_ptr(lens_shutter)
     );
 
     return {grad_means, grad_scales, grad_rotations, grad_opacities, grad_sh_coefficients_0, grad_sh_coefficients_rest, grad_w2c};
@@ -228,6 +248,7 @@ faster_gs::rasterization::inference_wrapper(
     const float near_plane,
     const float far_plane,
     const bool proper_antialiasing,
+    const torch::Tensor& lens_shutter,
     const bool to_chw,
     const bool clamp_output)
 {
@@ -269,6 +290,7 @@ faster_gs::rasterization::inference_wrapper(
         near_plane,
         far_plane,
         proper_antialiasing,
+        lens_shutter_ptr(lens_shutter),
         to_chw,
         clamp_output
     );
@@ -297,7 +319,8 @@ faster_gs::rasterization::pruning_scores_wrapper(
     const float center_y,
     const float near_plane,
     const float far_plane,
-    const bool proper_antialiasing)
+    const bool proper_antialiasing,
+    const torch::Tensor& lens_shutter)
 {
     const int n_primitives = means.size(0);
     const int total_sh_bases = sh_coefficients_rest.size(1);
@@ -334,6 +357,7 @@ faster_gs::rasterization::pruning_scores_wrapper(
         center_y,
         near_plane,
         far_plane,
-        proper_antialiasing
+        proper_antialiasing,
+        lens_shutter_ptr(lens_shutter)
     );
 }

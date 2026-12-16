@@ -34,6 +34,7 @@ void faster_gs::rasterization::inference(
     const float near_plane,
     const float far_plane,
     const bool proper_antialiasing,
+    const LensShutter* lens_shutter,
     const bool to_chw,
     const bool clamp_output)
 {
@@ -62,7 +63,8 @@ void faster_gs::rasterization::inference(
     cudaMemset(primitive_buffers.n_visible_primitives, 0, sizeof(uint));
     cudaMemset(primitive_buffers.n_instances, 0, sizeof(uint));
 
-    kernels::inference::preprocess_cu<<<div_round_up(n_primitives, config::block_size_preprocess), config::block_size_preprocess>>>(
+    const auto preprocess_kernel = SELECT_PROJECTION_KERNEL(kernels::inference::preprocess_cu, lens_shutter);
+    preprocess_kernel<<<div_round_up(n_primitives, config::block_size_preprocess), config::block_size_preprocess>>>(
         means,
         scales,
         rotations,
@@ -93,7 +95,8 @@ void faster_gs::rasterization::inference(
         center_y,
         near_plane,
         far_plane,
-        proper_antialiasing
+        proper_antialiasing,
+        lens_shutter != nullptr ? *lens_shutter : LensShutter{}
     );
     CHECK_CUDA(config::debug, "preprocess")
 

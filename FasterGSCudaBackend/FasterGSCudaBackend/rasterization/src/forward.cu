@@ -37,7 +37,8 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
     const float center_y,
     const float near_plane,
     const float far_plane,
-    const bool proper_antialiasing)
+    const bool proper_antialiasing,
+    const LensShutter* lens_shutter)
 {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const dim3 block(config::tile_width, config::tile_height, 1);
@@ -64,7 +65,8 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
     cudaMemset(primitive_buffers.n_visible_primitives, 0, sizeof(uint));
     cudaMemset(primitive_buffers.n_instances, 0, sizeof(uint));
 
-    kernels::forward::preprocess_cu<<<div_round_up(n_primitives, config::block_size_preprocess), config::block_size_preprocess>>>(
+    const auto preprocess_kernel = SELECT_PROJECTION_KERNEL(kernels::forward::preprocess_cu, lens_shutter);
+    preprocess_kernel<<<div_round_up(n_primitives, config::block_size_preprocess), config::block_size_preprocess>>>(
         means,
         scales,
         rotations,
@@ -96,7 +98,8 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
         center_y,
         near_plane,
         far_plane,
-        proper_antialiasing
+        proper_antialiasing,
+        lens_shutter != nullptr ? *lens_shutter : LensShutter{}
     );
     CHECK_CUDA(config::debug, "preprocess")
 

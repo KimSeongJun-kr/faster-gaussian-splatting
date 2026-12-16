@@ -25,7 +25,8 @@ namespace faster_gs::rasterization {
         const float center_y,
         const float near_plane,
         const float far_plane,
-        const bool proper_antialiasing);
+        const bool proper_antialiasing,
+        const torch::Tensor& lens_shutter);
 
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
     backward_wrapper(
@@ -57,6 +58,7 @@ namespace faster_gs::rasterization {
         const float near_plane,
         const float far_plane,
         const bool proper_antialiasing,
+        const torch::Tensor& lens_shutter,
         const int n_instances,
         const int n_buckets,
         const int instance_primitive_indices_selector,
@@ -83,6 +85,7 @@ namespace faster_gs::rasterization {
         const float near_plane,
         const float far_plane,
         const bool proper_antialiasing,
+        const torch::Tensor& lens_shutter,
         const bool to_chw,
         const bool clamp_output);
 
@@ -107,6 +110,7 @@ namespace faster_gs::rasterization {
         const float center_y,
         const float near_plane,
         const float far_plane,
-        const bool proper_antialiasing);
+        const bool proper_antialiasing,
+        const torch::Tensor& lens_shutter);
 
 }

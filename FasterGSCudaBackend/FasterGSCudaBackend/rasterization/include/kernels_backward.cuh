@@ -2,6 +2,7 @@
 
 #include "rasterization_config.h"
 #include "kernel_utils.cuh"
+#include "lens_shutter.cuh"
 #include "sh_utils.cuh"
 #include "buffer_utils.h"
 #include "helper_math.h"
@@ -13,6 +14,7 @@ namespace cg = cooperative_groups;
 
 namespace faster_gs::rasterization::kernels::backward {
 
+    template <Projection projection_mode>
     __global__ void preprocess_backward_cu(
         const float3* __restrict__ means,
         const float3* __restrict__ scales,
@@ -43,8 +45,10 @@ namespace faster_gs::rasterization::kernels::backward {
         const float focal_y,
         const float center_x,
         const float center_y,
-        const bool proper_antialiasing)
+        const bool proper_antialiasing,
+        const LensShutter lens)
     {
+        constexpr bool lens_enabled = projection_mode != Projection::pinhole;
         constexpr uint warp_size = 32;
         auto block = cg::this_thread_block();
         auto warp = cg::tiled_partition<warp_size>(block);
@@ -90,11 +94,18 @@ namespace faster_gs::rasterization::kernels::backward {
 
         if (!active) return;
 
-        const float4 w2c_r3 = w2c[2];
+        float4 w2c_r3 = w2c[2];
+        LensProjection projection; // only set and read if lens_enabled
+        if constexpr (lens_enabled) {
+            projection = project_with_lens_shutter(lens, w2c, mean3d, width, height, focal_x, focal_y, center_x, center_y);
+            w2c_r3 = projection.w2c_r3;
+        }
         const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
-        const float4 w2c_r1 = w2c[0];
+        float4 w2c_r1 = w2c[0];
+        if constexpr (lens_enabled) w2c_r1 = projection.w2c_r1;
         const float x = (w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w) / depth;
-        const float4 w2c_r2 = w2c[1];
+        float4 w2c_r2 = w2c[1];
+        if constexpr (lens_enabled) w2c_r2 = projection.w2c_r2;
         const float y = (w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w) / depth;
 
         // compute 3d covariance from scale and rotation
@@ -118,26 +129,31 @@ namespace faster_gs::rasterization::kernels::backward {
         };
 
         // ewa splatting gradient helpers
-        const float clip_left = (-0.15f * width - center_x) / focal_x;
-        const float clip_right = (1.15f * width - center_x) / focal_x;
-        const float clip_top = (-0.15f * height - center_y) / focal_y;
-        const float clip_bottom = (1.15f * height - center_y) / focal_y;
+        const float clip_left = lens_enabled ? lens.clip_left : (-0.15f * width - center_x) / focal_x;
+        const float clip_right = lens_enabled ? lens.clip_right : (1.15f * width - center_x) / focal_x;
+        const float clip_top = lens_enabled ? lens.clip_top : (-0.15f * height - center_y) / focal_y;
+        const float clip_bottom = lens_enabled ? lens.clip_bottom : (1.15f * height - center_y) / focal_y;
         const float x_clipped = clamp(x, clip_left, clip_right);
         const float y_clipped = clamp(y, clip_top, clip_bottom);
         const float j11 = focal_x / depth;
         const float j13 = -j11 * x_clipped;
         const float j22 = focal_y / depth;
         const float j23 = -j22 * y_clipped;
-        const float3 jw_r1 = make_float3(
+        float3 jw_r1 = make_float3(
             j11 * w2c_r1.x + j13 * w2c_r3.x,
             j11 * w2c_r1.y + j13 * w2c_r3.y,
             j11 * w2c_r1.z + j13 * w2c_r3.z
         );
-        const float3 jw_r2 = make_float3(
+        float3 jw_r2 = make_float3(
             j22 * w2c_r2.x + j23 * w2c_r3.x,
             j22 * w2c_r2.y + j23 * w2c_r3.y,
             j22 * w2c_r2.z + j23 * w2c_r3.z
         );
+        const float3 jw_r1_pinhole = jw_r1, jw_r2_pinhole = jw_r2; // only read if lens_enabled
+        if constexpr (lens_enabled) {
+            jw_r1 = projection.a11 * jw_r1_pinhole + projection.a12 * jw_r2;
+            jw_r2 = projection.a21 * jw_r1_pinhole + projection.a22 * jw_r2;
+        }
         const float3 jwc_r1 = make_float3(
             jw_r1.x * cov3d.m11 + jw_r1.y * cov3d.m12 + jw_r1.z * cov3d.m13,
             jw_r1.x * cov3d.m12 + jw_r1.y * cov3d.m22 + jw_r1.z * cov3d.m23,
@@ -150,7 +166,16 @@ namespace faster_gs::rasterization::kernels::backward {
         );
 
         // 2d covariance gradient
-        const float a_raw = dot(jwc_r1, jw_r1), b = dot(jwc_r1, jw_r2), c_raw = dot(jwc_r2, jw_r2);
+        float a_raw = dot(jwc_r1, jw_r1), b = dot(jwc_r1, jw_r2), c_raw = dot(jwc_r2, jw_r2);
+        UnscentedProjection unscented; // only set and read if the projection is unscented
+        if constexpr (projection_mode == Projection::unscented) {
+            unscented = project_unscented(lens, projection, w2c, mean3d, R, raw_scale, width, height, focal_x, focal_y, center_x, center_y);
+            if (unscented.valid) {
+                a_raw = unscented.cov2d.x;
+                b = unscented.cov2d.y;
+                c_raw = unscented.cov2d.z;
+            }
+        }
         const float kernel_size = proper_antialiasing ? config::dilation_proper_antialiasing : config::dilation;
         const float a = a_raw + kernel_size, c = c_raw + kernel_size;
         const float aa = a * a, bb = b * b, cc = c * c;
@@ -206,16 +231,38 @@ namespace faster_gs::rasterization::kernels::backward {
         };
 
         // gradient of J * W
-        const float3 dL_djw_r1 = 2.0f * make_float3(
+        float3 dL_djw_r1 = 2.0f * make_float3(
             jwc_r1.x * dL_dcov2d.x + jwc_r2.x * dL_dcov2d.y,
             jwc_r1.y * dL_dcov2d.x + jwc_r2.y * dL_dcov2d.y,
             jwc_r1.z * dL_dcov2d.x + jwc_r2.z * dL_dcov2d.y
         );
-        const float3 dL_djw_r2 = 2.0f * make_float3(
+        float3 dL_djw_r2 = 2.0f * make_float3(
             jwc_r1.x * dL_dcov2d.y + jwc_r2.x * dL_dcov2d.z,
             jwc_r1.y * dL_dcov2d.y + jwc_r2.y * dL_dcov2d.z,
             jwc_r1.z * dL_dcov2d.y + jwc_r2.z * dL_dcov2d.z
         );
+
+        // back to the pinhole jacobian. Of its 2x2 factor, the distortion changes with the position,
+        // the change of the shear is neglected
+        float2 dL_dxy_from_distortion = make_float2(0.0f);
+        if constexpr (lens_enabled) {
+            const float dL_da11 = dot(dL_djw_r1, jw_r1_pinhole), dL_da12 = dot(dL_djw_r1, jw_r2_pinhole);
+            const float dL_da21 = dot(dL_djw_r2, jw_r1_pinhole), dL_da22 = dot(dL_djw_r2, jw_r2_pinhole);
+            const float dL_dd11 = projection.shear11 * dL_da11 + projection.shear21 * dL_da21;
+            const float dL_dd22 = projection.shear12 * dL_da12 + projection.shear22 * dL_da22;
+            const float dL_dd12 =
+                (projection.shear11 * dL_da12 + projection.shear21 * dL_da22) * focal_x / focal_y +
+                (projection.shear12 * dL_da11 + projection.shear22 * dL_da21) * focal_y / focal_x;
+            const float4 d = distort_second_derivatives(lens, x, y);
+            dL_dxy_from_distortion = make_float2(
+                dL_dd11 * d.x + dL_dd12 * d.y + dL_dd22 * d.z,
+                dL_dd11 * d.y + dL_dd12 * d.z + dL_dd22 * d.w
+            );
+
+            const float3 dL_djw_r1_lens = dL_djw_r1;
+            dL_djw_r1 = projection.a11 * dL_djw_r1_lens + projection.a21 * dL_djw_r2;
+            dL_djw_r2 = projection.a12 * dL_djw_r1_lens + projection.a22 * dL_djw_r2;
+        }
 
         // gradient of non-zero entries in J
         const float dL_dj11 = w2c_r1.x * dL_djw_r1.x + w2c_r1.y * dL_djw_r1.y + w2c_r1.z * dL_djw_r1.z;
@@ -224,7 +271,8 @@ namespace faster_gs::rasterization::kernels::backward {
         const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
 
         // load gradient of 2d mean
-        const float2 dL_dmean2d = grad_mean2d[primitive_idx];
+        const float2 dL_dmean2d_image = grad_mean2d[primitive_idx];
+        float2 dL_dmean2d = dL_dmean2d_image;
 
         // for adaptive density control
         if (densification_info != nullptr) {
@@ -244,12 +292,22 @@ namespace faster_gs::rasterization::kernels::backward {
             }
         }
 
+        // the 2x2 factor is the exact jacobian of the 2d mean, including the change of the exposure time
+        if constexpr (lens_enabled) {
+            dL_dmean2d = make_float2(
+                projection.a11 * dL_dmean2d.x + projection.a21 * dL_dmean2d.y,
+                projection.a12 * dL_dmean2d.x + projection.a22 * dL_dmean2d.y
+            );
+        }
+
         // mean3d camera space gradient from mean2d
         float3 dL_dmean3d_cam = make_float3(
             j11 * dL_dmean2d.x,
             j22 * dL_dmean2d.y,
             -j11 * x * dL_dmean2d.x - j22 * y * dL_dmean2d.y
         );
+
+        const float3 dL_dmean3d_cam_from_mean2d = dL_dmean3d_cam; // only read if lens_enabled
 
         // add mean3d camera space gradient from J while accounting for clipping
         const bool valid_x = x >= clip_left && x <= clip_right;
@@ -259,6 +317,13 @@ namespace faster_gs::rasterization::kernels::backward {
         const float factor_x = 1.0f + static_cast<float>(valid_x);
         const float factor_y = 1.0f + static_cast<float>(valid_y);
         dL_dmean3d_cam.z += (j11 * (factor_x * x_clipped * dL_dj13 - dL_dj11) + j22 * (factor_y * y_clipped * dL_dj23 - dL_dj22)) / depth;
+        if constexpr (lens_enabled) {
+            dL_dmean3d_cam += make_float3(
+                dL_dxy_from_distortion.x,
+                dL_dxy_from_distortion.y,
+                -(x * dL_dxy_from_distortion.x + y * dL_dxy_from_distortion.y)
+            ) / depth;
+        }
 
         // The primitive's rendered depth IS its camera-space z (see `depth` above),
         // so the blend pass's dL/d(primitive depth) lands here unchanged. Without
@@ -270,6 +335,28 @@ namespace faster_gs::rasterization::kernels::backward {
             dL_dmean3d_cam.z += grad_primitive_depth[primitive_idx];
         }
 
+        // the exposure time follows the primitive across the image; for the 2d mean this is already
+        // part of the 2x2 factor, for the covariance and the depth it is added here
+        float3 dL_dmean3d_cam_ref = dL_dmean3d_cam; // in the camera frame of the view matrix
+        if constexpr (lens_enabled) {
+            dL_dmean3d_cam += dot(dL_dmean3d_cam - dL_dmean3d_cam_from_mean2d, projection.p_dot) * projection.dn_dp;
+            dL_dmean3d_cam_ref = dL_dmean3d_cam.x * projection.e_r1 + dL_dmean3d_cam.y * projection.e_r2 + dL_dmean3d_cam.z * projection.e_r3;
+        }
+
+        // the unscented transform has its own chain from the 2d gradients to the 3d parameters
+        UnscentedGradients unscented_gradients; // only set and read if unscented.valid
+        if constexpr (projection_mode == Projection::unscented) {
+            if (unscented.valid) {
+                const float dL_ddepth = grad_primitive_depth != nullptr ? grad_primitive_depth[primitive_idx] : 0.0f;
+                const float3 dL_dmean_direct = dL_ddepth * (projection.p_dot.z * projection.dn_dp + make_float3(0.0f, 0.0f, 1.0f));
+                unscented_gradients = project_unscented_backward(
+                    unscented, projection, w2c, R, raw_scale, dL_dmean2d_image, dL_dcov2d,
+                    dL_dmean_direct.x * projection.e_r1 + dL_dmean_direct.y * projection.e_r2 + dL_dmean_direct.z * projection.e_r3
+                );
+                dL_dmean3d_cam_ref = unscented_gradients.mean_ref;
+            }
+        }
+
         // camera pose gradient: mean3d_cam = W * mean3d + t with [W | t] = the top three
         // w2c rows, so d/dW[row] = dL_dmean3d_cam[row] * [mean3d, 1]. The covariance
         // path through W and the SH view-direction path are omitted (geometry-only
@@ -277,7 +364,7 @@ namespace faster_gs::rasterization::kernels::backward {
         // so the coalesced group is well defined; non-finite entries contribute zero
         // instead of leaving the reduction.
         if (grad_w2c != nullptr) {
-            const float dL_dmean_cam[3] = {dL_dmean3d_cam.x, dL_dmean3d_cam.y, dL_dmean3d_cam.z};
+            const float dL_dmean_cam[3] = {dL_dmean3d_cam_ref.x, dL_dmean3d_cam_ref.y, dL_dmean3d_cam_ref.z};
             const float mean_hom[4] = {mean3d.x, mean3d.y, mean3d.z, 1.0f};
             const bool finite =
                 isfinite(dL_dmean_cam[0]) && isfinite(dL_dmean_cam[1]) && isfinite(dL_dmean_cam[2]) &&
@@ -295,11 +382,14 @@ namespace faster_gs::rasterization::kernels::backward {
         }
 
         // 3d mean gradient from splatting
-        const float3 dL_dmean3d_from_splatting = make_float3(
+        float3 dL_dmean3d_from_splatting = make_float3(
             w2c_r1.x * dL_dmean3d_cam.x + w2c_r2.x * dL_dmean3d_cam.y + w2c_r3.x * dL_dmean3d_cam.z,
             w2c_r1.y * dL_dmean3d_cam.x + w2c_r2.y * dL_dmean3d_cam.y + w2c_r3.y * dL_dmean3d_cam.z,
             w2c_r1.z * dL_dmean3d_cam.x + w2c_r2.z * dL_dmean3d_cam.y + w2c_r3.z * dL_dmean3d_cam.z
         );
+        if constexpr (projection_mode == Projection::unscented) {
+            if (unscented.valid) dL_dmean3d_from_splatting = unscented_gradients.mean;
+        }
 
         // write total 3d mean gradient
         const float3 dL_dmean3d = dL_dmean3d_from_splatting + dL_dmean3d_from_color;
@@ -314,11 +404,14 @@ namespace faster_gs::rasterization::kernels::backward {
             R.m13 * R.m13 * dL_dcov3d.m11 + R.m23 * R.m23 * dL_dcov3d.m22 + R.m33 * R.m33 * dL_dcov3d.m33 +
                 2.0f * (R.m13 * R.m23 * dL_dcov3d.m12 + R.m13 * R.m33 * dL_dcov3d.m13 + R.m23 * R.m33 * dL_dcov3d.m23)
         );
-        const float3 dL_dscale = 2.0f * variance * dL_dvariance;
+        float3 dL_dscale = 2.0f * variance * dL_dvariance;
+        if constexpr (projection_mode == Projection::unscented) {
+            if (unscented.valid) dL_dscale = unscented_gradients.raw_scale;
+        }
         grad_scales[primitive_idx] = dL_dscale;
 
         // rotation gradient
-        const mat3x3 dL_dR = {
+        mat3x3 dL_dR = {
             2.0f * (RSS.m11 * dL_dcov3d.m11 + RSS.m21 * dL_dcov3d.m12 + RSS.m31 * dL_dcov3d.m13),
             2.0f * (RSS.m12 * dL_dcov3d.m11 + RSS.m22 * dL_dcov3d.m12 + RSS.m32 * dL_dcov3d.m13),
             2.0f * (RSS.m13 * dL_dcov3d.m11 + RSS.m23 * dL_dcov3d.m12 + RSS.m33 * dL_dcov3d.m13),
@@ -329,6 +422,9 @@ namespace faster_gs::rasterization::kernels::backward {
             2.0f * (RSS.m12 * dL_dcov3d.m13 + RSS.m22 * dL_dcov3d.m23 + RSS.m32 * dL_dcov3d.m33),
             2.0f * (RSS.m13 * dL_dcov3d.m13 + RSS.m23 * dL_dcov3d.m23 + RSS.m33 * dL_dcov3d.m33)
         };
+        if constexpr (projection_mode == Projection::unscented) {
+            if (unscented.valid) dL_dR = unscented_gradients.R;
+        }
         const float4 dL_drotation = convert_quaternion_to_rotation_matrix_backward(raw_rotation, dL_dR);
         grad_rotations[primitive_idx] = dL_drotation;
 

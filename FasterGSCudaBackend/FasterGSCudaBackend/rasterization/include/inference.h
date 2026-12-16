@@ -2,6 +2,7 @@
 
 #include "buffer_utils.h"
 #include "helper_math.h"
+#include "lens_shutter.h"
 #include <functional>
 
 namespace faster_gs::rasterization {
@@ -32,6 +33,7 @@ namespace faster_gs::rasterization {
         const float near_plane,
         const float far_plane,
         const bool proper_antialiasing,
+        const LensShutter* lens_shutter,
         const bool to_chw,
         const bool clamp_output);
 

@@ -33,7 +33,8 @@ void faster_gs::rasterization::pruning_scores(
     const float center_y,
     const float near_plane,
     const float far_plane,
-    const bool proper_antialiasing)
+    const bool proper_antialiasing,
+    const LensShutter* lens_shutter)
 {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const dim3 block(config::tile_width, config::tile_height, 1);
@@ -60,7 +61,8 @@ void faster_gs::rasterization::pruning_scores(
     cudaMemset(primitive_buffers.n_visible_primitives, 0, sizeof(uint));
     cudaMemset(primitive_buffers.n_instances, 0, sizeof(uint));
 
-    kernels::pruning_scores::preprocess_cu<<<div_round_up(n_primitives, config::block_size_preprocess), config::block_size_preprocess>>>(
+    const auto preprocess_kernel = SELECT_PROJECTION_KERNEL(kernels::pruning_scores::preprocess_cu, lens_shutter);
+    preprocess_kernel<<<div_round_up(n_primitives, config::block_size_preprocess), config::block_size_preprocess>>>(
         means,
         scales,
         rotations,
@@ -91,7 +93,8 @@ void faster_gs::rasterization::pruning_scores(
         center_y,
         near_plane,
         far_plane,
-        proper_antialiasing
+        proper_antialiasing,
+        lens_shutter != nullptr ? *lens_shutter : LensShutter{}
     );
     CHECK_CUDA(config::debug, "preprocess")
 

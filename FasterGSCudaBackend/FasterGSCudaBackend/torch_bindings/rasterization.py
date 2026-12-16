@@ -1,8 +1,113 @@
-from typing import NamedTuple, Any, Optional
+from functools import lru_cache
+from math import isfinite, sqrt
+from typing import Any, NamedTuple, Optional, Sequence, Tuple
+
 import torch
 from torch.autograd.function import once_differentiable
 
 from FasterGSCudaBackend import _C
+
+
+_NO_LENS_SHUTTER = torch.empty(0)
+_CLIP_MARGIN = 0.15  # of the image size, as for the pinhole camera
+_MAX_READOUT_POSITION = 0.5 + _CLIP_MARGIN
+
+
+def distort_point(distortion: Sequence[float], x: float, y: float) -> Tuple[float, float]:
+    """OpenCV rational model, normalized to normalized coordinates. `distortion` = (k1, k2, p1, p2, k3, k4, k5, k6)."""
+    k1, k2, p1, p2, k3, k4, k5, k6 = distortion
+    r_sq = x * x + y * y
+    radial = (1 + r_sq * (k1 + r_sq * (k2 + r_sq * k3))) / (1 + r_sq * (k4 + r_sq * (k5 + r_sq * k6)))
+    return (
+        x * radial + 2 * p1 * x * y + p2 * (r_sq + 2 * x * x),
+        y * radial + p1 * (r_sq + 2 * y * y) + 2 * p2 * x * y,
+    )
+
+
+def undistort_point(distortion: Sequence[float], x: float, y: float) -> Tuple[float, float]:
+    """Inverse of `distort_point` by fixed-point iteration. Raises ValueError where it does not converge."""
+    u, v = x, y
+    for _ in range(200):
+        x_d, y_d = distort_point(distortion, u, v)
+        if not (isfinite(x_d) and isfinite(y_d)) or abs(u) + abs(v) > 100:
+            break
+        error_x, error_y = x - x_d, y - y_d
+        if abs(error_x) + abs(error_y) < 1e-10:
+            return u, v
+        u, v = u + error_x, v + error_y
+    raise ValueError(f'distortion {tuple(distortion)} cannot be inverted at normalized image point ({x:.3f}, {y:.3f})')
+
+
+@lru_cache(maxsize=256)
+def _lens_bounds(
+    distortion: Tuple[float, ...], width: int, height: int,
+    focal_x: float, focal_y: float, center_x: float, center_y: float,
+) -> Tuple[float, float, float, float, float]:
+    """(max_radius_sq, clip_left, clip_right, clip_top, clip_bottom) from the undistorted image border."""
+    n = 16
+    border = [(i / n * width, y) for i in range(n + 1) for y in (0, height)]
+    border += [(x, i / n * height) for i in range(n + 1) for x in (0, width)]
+    points = [undistort_point(distortion, (u - center_x) / focal_x, (v - center_y) / focal_y) for u, v in border]
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    margin_x, margin_y = _CLIP_MARGIN * (max(xs) - min(xs)), _CLIP_MARGIN * (max(ys) - min(ys))
+    border_radius = sqrt(max(x * x + y * y for x, y in points))
+
+    # largest radius up to which the radial part grows, at most a little beyond the image
+    def radial(r: float) -> float:
+        return distort_point(distortion[:2] + (0.0, 0.0) + distortion[4:], r, 0.0)[0]
+
+    max_radius, n_steps = 0.0, 400
+    for i in range(1, n_steps + 1):
+        r = 1.3 * border_radius * i / n_steps
+        if radial(r) - radial(r - 1.3 * border_radius / n_steps) <= 0.1 * 1.3 * border_radius / n_steps:
+            break
+        max_radius = r
+    if max_radius < border_radius:
+        raise ValueError(f'distortion {distortion} folds back inside the image (use a fisheye model instead)')
+    return max_radius ** 2, min(xs) - margin_x, max(xs) + margin_x, min(ys) - margin_y, max(ys) + margin_y
+
+
+def make_lens_shutter(
+    width: int,
+    height: int,
+    focal_x: float,
+    focal_y: float,
+    center_x: float,
+    center_y: float,
+    near_plane: float,
+    distortion: Sequence[float] = (),
+    readout_time: float = 0.0,
+    velocity: Sequence[float] = (0.0, 0.0, 0.0),
+    angular_velocity: Sequence[float] = (0.0, 0.0, 0.0),
+    vertical: bool = False,
+    projection: str = 'jacobian',
+) -> torch.Tensor:
+    """`RasterizerSettings.lens_shutter` for one image.
+
+    distortion: OpenCV coefficients (k1, k2, p1, p2[, k3[, k4, k5, k6]]).
+    readout_time: seconds from the first to the last column (row if `vertical`), negative if read in the
+        other direction. The view matrix holds at the middle of the readout.
+    velocity, angular_velocity: motion of the camera in its own frame at that time, per second.
+    projection: how the 2d covariance is obtained, both have exact projected positions.
+        'jacobian': linearization of the full projection at the mean (one projection per primitive).
+        'unscented': 7 projected sigma points as in 3DGUT, which also moves the 2d mean.
+        Primitives with a sigma point close to the camera plane or with a mean more than 15% outside of the
+        image fall back to 'jacobian', whose clipping keeps them from covering the image.
+    """
+    if projection not in ('jacobian', 'unscented'):
+        raise ValueError(f"projection must be 'jacobian' or 'unscented', got {projection!r}")
+    distortion = tuple(float(d) for d in distortion)
+    if len(distortion) > 8 and any(distortion[8:]):
+        raise ValueError('only the first 8 OpenCV distortion coefficients are supported')
+    distortion = (distortion + (0.0,) * 8)[:8]
+    bounds = _lens_bounds(
+        distortion, int(width), int(height), float(focal_x), float(focal_y), float(center_x), float(center_y))
+    # the order is the one of struct LensShutter in rasterization/include/lens_shutter.h
+    return torch.tensor([
+        *distortion, *bounds, float(vertical), float(readout_time),
+        *(float(v) for v in velocity), *(float(w) for w in angular_velocity),
+        _MAX_READOUT_POSITION, float(near_plane), float(projection == 'unscented'),
+    ], dtype=torch.float32)
 
 
 class RasterizerSettings(NamedTuple):
@@ -19,6 +124,8 @@ class RasterizerSettings(NamedTuple):
     near_plane: float  # near clipping plane distance
     far_plane: float  # far clipping plane distance
     proper_antialiasing: bool  # whether to use proper antialiasing
+    # lens distortion and rolling shutter from `make_lens_shutter`, None = pinhole camera with a global shutter
+    lens_shutter: Optional[torch.Tensor] = None
 
     def as_tuple(self) -> tuple:
         return (
@@ -35,6 +142,7 @@ class RasterizerSettings(NamedTuple):
             self.near_plane,
             self.far_plane,
             self.proper_antialiasing,
+            _NO_LENS_SHUTTER if self.lens_shutter is None else self.lens_shutter,
         )
 
 

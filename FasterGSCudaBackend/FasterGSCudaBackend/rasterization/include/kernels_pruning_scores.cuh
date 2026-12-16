@@ -2,6 +2,7 @@
 
 #include "rasterization_config.h"
 #include "kernel_utils.cuh"
+#include "lens_shutter.cuh"
 #include "sh_utils.cuh"
 #include "buffer_utils.h"
 #include "helper_math.h"
@@ -11,6 +12,7 @@ namespace cg = cooperative_groups;
 
 namespace faster_gs::rasterization::kernels::pruning_scores {
 
+    template <Projection projection_mode>
     __global__ void preprocess_cu(
         const float3* __restrict__ means,
         const float3* __restrict__ scales,
@@ -42,8 +44,10 @@ namespace faster_gs::rasterization::kernels::pruning_scores {
         const float center_y,
         const float near_plane,
         const float far_plane,
-        const bool proper_antialiasing)
+        const bool proper_antialiasing,
+        const LensShutter lens)
     {
+        constexpr bool lens_enabled = projection_mode != Projection::pinhole;
         constexpr uint warp_size = 32;
         auto block = cg::this_thread_block();
         auto warp = cg::tiled_partition<warp_size>(block);
@@ -60,7 +64,12 @@ namespace faster_gs::rasterization::kernels::pruning_scores {
         const float3 mean3d = means[primitive_idx];
 
         // z culling
-        const float4 w2c_r3 = w2c[2];
+        float4 w2c_r3 = w2c[2];
+        LensProjection projection; // only set and read if lens_enabled
+        if constexpr (lens_enabled) {
+            projection = project_with_lens_shutter(lens, w2c, mean3d, width, height, focal_x, focal_y, center_x, center_y);
+            w2c_r3 = projection.w2c_r3;
+        }
         const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
         if (depth < near_plane || depth > far_plane) active = false;
 
@@ -94,32 +103,39 @@ namespace faster_gs::rasterization::kernels::pruning_scores {
         };
 
         // compute 2d mean in normalized image coordinates
-        const float4 w2c_r1 = w2c[0];
+        float4 w2c_r1 = w2c[0];
+        if constexpr (lens_enabled) w2c_r1 = projection.w2c_r1;
         const float x = (w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w) / depth;
-        const float4 w2c_r2 = w2c[1];
+        float4 w2c_r2 = w2c[1];
+        if constexpr (lens_enabled) w2c_r2 = projection.w2c_r2;
         const float y = (w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w) / depth;
 
         // ewa splatting
-        const float clip_left = (-0.15f * width - center_x) / focal_x;
-        const float clip_right = (1.15f * width - center_x) / focal_x;
-        const float clip_top = (-0.15f * height - center_y) / focal_y;
-        const float clip_bottom = (1.15f * height - center_y) / focal_y;
+        const float clip_left = lens_enabled ? lens.clip_left : (-0.15f * width - center_x) / focal_x;
+        const float clip_right = lens_enabled ? lens.clip_right : (1.15f * width - center_x) / focal_x;
+        const float clip_top = lens_enabled ? lens.clip_top : (-0.15f * height - center_y) / focal_y;
+        const float clip_bottom = lens_enabled ? lens.clip_bottom : (1.15f * height - center_y) / focal_y;
         const float x_clipped = clamp(x, clip_left, clip_right);
         const float y_clipped = clamp(y, clip_top, clip_bottom);
         const float j11 = focal_x / depth;
         const float j13 = -j11 * x_clipped;
         const float j22 = focal_y / depth;
         const float j23 = -j22 * y_clipped;
-        const float3 jw_r1 = make_float3(
+        float3 jw_r1 = make_float3(
             j11 * w2c_r1.x + j13 * w2c_r3.x,
             j11 * w2c_r1.y + j13 * w2c_r3.y,
             j11 * w2c_r1.z + j13 * w2c_r3.z
         );
-        const float3 jw_r2 = make_float3(
+        float3 jw_r2 = make_float3(
             j22 * w2c_r2.x + j23 * w2c_r3.x,
             j22 * w2c_r2.y + j23 * w2c_r3.y,
             j22 * w2c_r2.z + j23 * w2c_r3.z
         );
+        if constexpr (lens_enabled) {
+            const float3 jw_r1_pinhole = jw_r1;
+            jw_r1 = projection.a11 * jw_r1_pinhole + projection.a12 * jw_r2;
+            jw_r2 = projection.a21 * jw_r1_pinhole + projection.a22 * jw_r2;
+        }
         const float3 jwc_r1 = make_float3(
             jw_r1.x * cov3d.m11 + jw_r1.y * cov3d.m12 + jw_r1.z * cov3d.m13,
             jw_r1.x * cov3d.m12 + jw_r1.y * cov3d.m22 + jw_r1.z * cov3d.m23,
@@ -135,6 +151,11 @@ namespace faster_gs::rasterization::kernels::pruning_scores {
             dot(jwc_r1, jw_r2),
             dot(jwc_r2, jw_r2)
         );
+        UnscentedProjection unscented; // only set and read if the projection is unscented
+        if constexpr (projection_mode == Projection::unscented) {
+            unscented = project_unscented(lens, projection, w2c, mean3d, R, raw_scale, width, height, focal_x, focal_y, center_x, center_y);
+            if (unscented.valid) cov2d = unscented.cov2d;
+        }
         const float determinant_raw = cov2d.x * cov2d.z - cov2d.y * cov2d.y;
         const float kernel_size = proper_antialiasing ? config::dilation_proper_antialiasing : config::dilation;
         cov2d.x += kernel_size;
@@ -152,10 +173,14 @@ namespace faster_gs::rasterization::kernels::pruning_scores {
         }
 
         // 2d mean in screen space
-        const float2 mean2d = make_float2(
+        float2 mean2d = make_float2(
             x * focal_x + center_x,
             y * focal_y + center_y
         );
+        if constexpr (lens_enabled) mean2d = projection.mean2d;
+        if constexpr (projection_mode == Projection::unscented) {
+            if (unscented.valid) mean2d = unscented.mean2d;
+        }
 
         // compute bounds
         const float power_threshold = config::original_opacity_interpretation ? logf(opacity * config::min_alpha_threshold_rcp) : config::max_power_threshold;

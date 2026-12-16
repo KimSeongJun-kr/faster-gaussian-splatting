@@ -47,7 +47,8 @@ void faster_gs::rasterization::backward(
     const float focal_y,
     const float center_x,
     const float center_y,
-    const bool proper_antialiasing)
+    const bool proper_antialiasing,
+    const LensShutter* lens_shutter)
 {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const int n_tiles = grid.x * grid.y;
@@ -114,7 +115,8 @@ void faster_gs::rasterization::backward(
         dispatch_rasterize_backward(instance_buffers.primitive_indices.Current());
     }
 
-    kernels::backward::preprocess_backward_cu<<<div_round_up(n_primitives, config::block_size_preprocess_backward), config::block_size_preprocess_backward, config::block_size_preprocess_backward * total_sh_bases * sizeof(float3)>>>(
+    const auto preprocess_backward_kernel = SELECT_PROJECTION_KERNEL(kernels::backward::preprocess_backward_cu, lens_shutter);
+    preprocess_backward_kernel<<<div_round_up(n_primitives, config::block_size_preprocess_backward), config::block_size_preprocess_backward, config::block_size_preprocess_backward * total_sh_bases * sizeof(float3)>>>(
         means,
         scales,
         rotations,
@@ -144,7 +146,8 @@ void faster_gs::rasterization::backward(
         focal_y,
         center_x,
         center_y,
-        proper_antialiasing
+        proper_antialiasing,
+        lens_shutter != nullptr ? *lens_shutter : LensShutter{}
     );
     CHECK_CUDA(config::debug, "preprocess_backward")
 
