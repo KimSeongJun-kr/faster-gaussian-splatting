@@ -12,7 +12,7 @@ namespace faster_gs::rasterization::kernels {
     struct LensProjection {
         float4 w2c_r1, w2c_r2, w2c_r3;
         float2 mean2d;
-        float a11, a12, a21, a22; // shear * distortion
+        float a11, a12, a21, a22; // shear * distortion, the exact jacobian of the 2d mean if in_view
         float shear11, shear12, shear21, shear22;
         float n; // readout position at which the primitive is exposed
         float depth; // camera space z at that time
@@ -174,6 +174,23 @@ namespace faster_gs::rasterization::kernels {
                 continue;
             }
 
+            // Like the ewa jacobian, the shear of the covariance is that of the closest direction within the clipping
+            // bounds. The exact one grows with the distance from the image over the depth: primitives far above or
+            // below the view, next to the camera plane, would be smeared over the whole image.
+            out.in_view = x >= lens.clip_left && x <= lens.clip_right && y >= lens.clip_top && y <= lens.clip_bottom;
+            float gx_shear = gx, gy_shear = gy;
+            if (rolling && !out.in_view) {
+                const float x_clipped = clamp(x, lens.clip_left, lens.clip_right);
+                const float y_clipped = clamp(y, lens.clip_top, lens.clip_bottom);
+                const float3 p_clipped = make_float3(x_clipped, y_clipped, 1.0f) * fmaxf(p.z, lens.near_plane);
+                const float3 p_dot = -lens.readout_time * (cross(w, p_clipped) + v_rotated);
+                const float x_dot = z_rcp * (p_dot.x - x_clipped * p_dot.z);
+                const float y_dot = z_rcp * (p_dot.y - y_clipped * p_dot.z);
+                gx_shear = focal_x * (d11 * x_dot + d12 * y_dot) * n_lines_rcp;
+                gy_shear = focal_y * (d21 * x_dot + d22 * y_dot) * n_lines_rcp;
+            }
+            const float shear_rcp = 1.0f / fmaxf(1.0f - (vertical ? gy_shear : gx_shear), min_slope);
+
             // distortion in pixels
             const float s11 = d11, s12 = d12 * focal_x / focal_y;
             const float s21 = d21 * focal_y / focal_x, s22 = d22;
@@ -189,17 +206,17 @@ namespace faster_gs::rasterization::kernels {
                 out.dv_dp_ref = dv_dp;
             }
             else if (!vertical) {
-                out.shear11 = slope_rcp; out.shear21 = gy * slope_rcp;
-                out.a11 = slope_rcp * s11; out.a12 = slope_rcp * s12;
-                out.a21 = s21 + gy * out.a11; out.a22 = s22 + gy * out.a12;
+                out.shear11 = shear_rcp; out.shear21 = gy_shear * shear_rcp;
+                out.a11 = shear_rcp * s11; out.a12 = shear_rcp * s12;
+                out.a21 = s21 + gy_shear * out.a11; out.a22 = s22 + gy_shear * out.a12;
                 out.dn_dp = slope_rcp * n_lines_rcp * du_dp;
                 out.du_dp_ref = slope_rcp * du_dp;
                 out.dv_dp_ref = dv_dp + gy * out.du_dp_ref;
             }
             else {
-                out.shear22 = slope_rcp; out.shear12 = gx * slope_rcp;
-                out.a21 = slope_rcp * s21; out.a22 = slope_rcp * s22;
-                out.a11 = s11 + gx * out.a21; out.a12 = s12 + gx * out.a22;
+                out.shear22 = shear_rcp; out.shear12 = gx_shear * shear_rcp;
+                out.a21 = shear_rcp * s21; out.a22 = shear_rcp * s22;
+                out.a11 = s11 + gx_shear * out.a21; out.a12 = s12 + gx_shear * out.a22;
                 out.dn_dp = slope_rcp * n_lines_rcp * dv_dp;
                 out.dv_dp_ref = slope_rcp * dv_dp;
                 out.du_dp_ref = du_dp + gx * out.dv_dp_ref;
@@ -208,7 +225,6 @@ namespace faster_gs::rasterization::kernels {
             out.dv_dp_ref = out.dv_dp_ref.x * out.e_r1 + out.dv_dp_ref.y * out.e_r2 + out.dv_dp_ref.z * out.e_r3;
             out.n = n;
             out.depth = p.z;
-            out.in_view = x >= lens.clip_left && x <= lens.clip_right && y >= lens.clip_top && y <= lens.clip_bottom;
             out.w2c_r1 = make_float4(
                 out.e_r1.x * r1.x + out.e_r1.y * r2.x + out.e_r1.z * r3.x,
                 out.e_r1.x * r1.y + out.e_r1.y * r2.y + out.e_r1.z * r3.y,

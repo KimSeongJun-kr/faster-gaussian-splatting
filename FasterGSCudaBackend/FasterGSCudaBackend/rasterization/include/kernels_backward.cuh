@@ -295,7 +295,8 @@ namespace faster_gs::rasterization::kernels::backward {
             }
         }
 
-        // the 2x2 factor is the exact jacobian of the 2d mean, including the change of the exposure time
+        // the 2x2 factor is the jacobian of the 2d mean, including the change of the exposure time. It is exact up to
+        // the clipping bounds of the ewa jacobian
         if constexpr (lens_enabled) {
             dL_dmean2d = make_float2(
                 projection.a11 * dL_dmean2d.x + projection.a21 * dL_dmean2d.y,
