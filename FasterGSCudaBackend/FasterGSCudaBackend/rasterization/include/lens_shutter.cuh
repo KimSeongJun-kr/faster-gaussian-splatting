@@ -123,7 +123,11 @@ namespace faster_gs::rasterization::kernels {
         const float center_y,
         const float n_start = 0.0f)
     {
-        constexpr float min_slope = 0.25f; // lower bound of 1 - (image velocity / readout velocity)
+        // lower bounds of 1 - (image velocity / readout velocity): for the drawn size and the gradient, and for
+        // newton's method, which would stop short of the solution with the first one
+        constexpr float min_slope = 0.25f;
+        constexpr float min_solver_slope = 0.02f;
+        constexpr float max_exposure_error = 0.01f; // of the readout position
 
         const float4 r1 = w2c[0], r2 = w2c[1], r3 = w2c[2];
         const float3 p_ref = make_float3(lens_dot_hom(r1, mean3d), lens_dot_hom(r2, mean3d), lens_dot_hom(r3, mean3d));
@@ -140,7 +144,7 @@ namespace faster_gs::rasterization::kernels {
         const int n_passes = rolling ? n_newton_steps + 1 : 1;
         for (int i = 0; i < n_passes; i++) {
             // E = exp(-[w] t), the sines are expanded as |w| t stays far below 0.1
-            const float t = n * lens.readout_time;
+            const float t = n * lens.readout_time + lens.mid_time;
             const float angle_sq = w_sq * t * t;
             const float s = -t * (1.0f - angle_sq / 6.0f);
             const float c = t * t * (0.5f - angle_sq / 24.0f);
@@ -163,16 +167,18 @@ namespace faster_gs::rasterization::kernels {
 
             const float3 v_rotated = make_float3(dot(out.e_r1, v), dot(out.e_r2, v), dot(out.e_r3, v));
             out.p_dot = -lens.readout_time * (cross(w, p) + v_rotated);
+            if (p.z < lens.near_plane) out.p_dot.z = 0.0f; // the depth is clamped there
             // image velocity in lines per unit readout position
             const float gx = dot(du_dp, out.p_dot) * n_lines_rcp;
             const float gy = dot(dv_dp, out.p_dot) * n_lines_rcp;
-            const float slope_rcp = 1.0f / fmaxf(1.0f - (vertical ? gy : gx), min_slope);
+            const float slope = 1.0f - (vertical ? gy : gx);
+            const float residual = n - ((vertical ? out.mean2d.y : out.mean2d.x) * n_lines_rcp - 0.5f);
 
             if (i + 1 < n_passes) {
-                const float residual = n - ((vertical ? out.mean2d.y : out.mean2d.x) * n_lines_rcp - 0.5f);
-                n = clamp(n - residual * slope_rcp, -lens.max_readout_position, lens.max_readout_position);
+                n = clamp(n - residual * (1.0f / fmaxf(slope, min_solver_slope)), -lens.max_readout_position, lens.max_readout_position);
                 continue;
             }
+            const float slope_rcp = 1.0f / fmaxf(slope, min_slope);
 
             // Like the ewa jacobian, the shear of the covariance is that of the closest direction within the clipping
             // bounds. The exact one grows with the distance from the image over the depth: primitives far above or
@@ -243,6 +249,15 @@ namespace faster_gs::rasterization::kernels {
                 out.e_r3.x * r1.z + out.e_r3.y * r2.z + out.e_r3.z * r3.z,
                 dot(out.e_r3, make_float3(r1.w, r2.w, r3.w) - t * v)
             );
+
+            // Nothing is exposed at n if the primitive is on another line at that time: it leaves the view before its
+            // line is read, or it is too fast for newton's method. A clamped n is right if the primitive is further
+            // outside. All kernels cull at depth 0.
+            const bool further_outside = fabsf(n) >= lens.max_readout_position && residual * n < 0.0f;
+            if (rolling && fabsf(residual) > max_exposure_error && !further_outside) {
+                out.depth = 0.0f;
+                out.w2c_r3 = make_float4(0.0f);
+            }
         }
         return out;
     }
@@ -261,9 +276,11 @@ namespace faster_gs::rasterization::kernels {
     };
 
     // 3DGUT only assigns tiles with the projected sigma points, a too large covariance does no harm there.
-    // Here the covariance is what gets blended, so the two cases in which the projection is far from linear
+    // Here the covariance is what gets blended, so the cases in which the projection is far from linear
     // over the extent of a primitive are left to the (clipped) jacobian, or single primitives cover the image:
-    // means outside of the clipping bounds and sigma points close to the camera plane.
+    // means outside of the clipping bounds, sigma points close to the camera plane or never exposed, and
+    // primitives that move over the image at half the speed of the readout or faster.
+    constexpr float max_unscented_shear = 2.0f;
     constexpr float min_sigma_point_relative_depth = 0.2f;
     constexpr float sigma_point_spread = 1.73205080757f;
 
@@ -282,7 +299,7 @@ namespace faster_gs::rasterization::kernels {
         const float center_y)
     {
         UnscentedProjection out;
-        out.valid = center.in_view;
+        out.valid = center.in_view && fmaxf(center.shear11, center.shear22) < max_unscented_shear;
         out.center = center.mean2d;
         const float min_depth = fmaxf(lens.near_plane, min_sigma_point_relative_depth * center.depth);
         const float3 axes[3] = {

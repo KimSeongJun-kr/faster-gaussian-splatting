@@ -1,6 +1,6 @@
 from functools import lru_cache
-from math import isfinite, sqrt
-from typing import Any, NamedTuple, Optional, Sequence, Tuple
+from math import hypot
+from typing import Any, Callable, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 from torch.autograd.function import once_differentiable
@@ -8,6 +8,8 @@ from torch.autograd.function import once_differentiable
 from FasterGSCudaBackend import _C
 
 
+# Version of the lens / rolling shutter projection that the compiled kernels implement, see lens_shutter.h
+LENS_SHUTTER_VERSION: int = _C.LENS_SHUTTER_VERSION
 _NO_LENS_SHUTTER = torch.empty(0)
 _NO_VELOCITIES = torch.empty(0)
 _CLIP_MARGIN = 0.15  # of the image size, as for the pinhole camera
@@ -25,18 +27,53 @@ def distort_point(distortion: Sequence[float], x: float, y: float) -> Tuple[floa
     )
 
 
-def undistort_point(distortion: Sequence[float], x: float, y: float) -> Tuple[float, float]:
-    """Inverse of `distort_point` by fixed-point iteration. Raises ValueError where it does not converge."""
-    u, v = x, y
-    for _ in range(200):
-        x_d, y_d = distort_point(distortion, u, v)
-        if not (isfinite(x_d) and isfinite(y_d)) or abs(u) + abs(v) > 100:
+def _growing_radius(distortion: Sequence[float], step: float, reached: Callable[[float, float], bool]) -> float:
+    """Largest undistorted radius, in multiples of `step`, up to which the radial part keeps growing (with a slope
+    above 0.1). The search ends where `reached(radius, distorted radius)`."""
+    radial_part = (*distortion[:2], 0.0, 0.0, *distortion[4:])
+    r, r_d = 0.0, 0.0
+    while not reached(r, r_d):
+        r_next = r + step
+        r_d_next = distort_point(radial_part, r_next, 0.0)[0]
+        if not r_d_next - r_d > 0.1 * step:
             break
+        r, r_d = r_next, r_d_next
+    return r
+
+
+def undistort_point(
+    distortion: Sequence[float], x: float, y: float, max_radius: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Inverse of `distort_point` within the radius up to which the distortion grows (`max_radius`, found here if
+    not given). Raises ValueError for points beyond it."""
+    radius = hypot(x, y)
+    if radius == 0.0:
+        return 0.0, 0.0
+    if max_radius is None:
+        max_radius = _growing_radius(distortion, radius / 400, lambda r, r_d: r_d > 1.1 * radius)
+    # bisection along the radius, then newton's method for the tangential part
+    radial_part = (*distortion[:2], 0.0, 0.0, *distortion[4:])
+    low, high = 0.0, max_radius
+    for _ in range(60):
+        mid = 0.5 * (low + high)
+        low, high = (mid, high) if distort_point(radial_part, mid, 0.0)[0] < radius else (low, mid)
+    u, v = x / radius * high, y / radius * high
+    h = 1e-6
+    for _ in range(20):
+        x_d, y_d = distort_point(distortion, u, v)
         error_x, error_y = x - x_d, y - y_d
         if abs(error_x) + abs(error_y) < 1e-10:
             return u, v
-        u, v = u + error_x, v + error_y
-    raise ValueError(f'distortion {tuple(distortion)} cannot be inverted at normalized image point ({x:.3f}, {y:.3f})')
+        (x_u, y_u), (x_v, y_v) = distort_point(distortion, u + h, v), distort_point(distortion, u, v + h)
+        j11, j12, j21, j22 = (x_u - x_d) / h, (x_v - x_d) / h, (y_u - y_d) / h, (y_v - y_d) / h
+        det = j11 * j22 - j12 * j21
+        if not det > 1e-3:
+            break
+        u += (j22 * error_x - j12 * error_y) / det
+        v += (j11 * error_y - j21 * error_x) / det
+        if hypot(u, v) > 1.01 * max_radius:
+            break
+    raise ValueError(f'distortion {tuple(distortion)} has no inverse at the normalized image point ({x:.3f}, {y:.3f})')
 
 
 @lru_cache(maxsize=256)
@@ -44,27 +81,28 @@ def _lens_bounds(
     distortion: Tuple[float, ...], width: int, height: int,
     focal_x: float, focal_y: float, center_x: float, center_y: float,
 ) -> Tuple[float, float, float, float, float]:
-    """(max_radius_sq, clip_left, clip_right, clip_top, clip_bottom) from the undistorted image border."""
+    """(max_radius_sq, clip_left, clip_right, clip_top, clip_bottom) from the undistorted image."""
     n = 16
-    border = [(i / n * width, y) for i in range(n + 1) for y in (0, height)]
-    border += [(x, i / n * height) for i in range(n + 1) for x in (0, width)]
-    points = [undistort_point(distortion, (u - center_x) / focal_x, (v - center_y) / focal_y) for u, v in border]
+    image = [((i / n * width - center_x) / focal_x, (j / n * height - center_y) / focal_y)
+             for i in range(n + 1) for j in range(n + 1)]
+    border_radius = max(hypot(x, y) for x, y in image)
+    max_radius = _growing_radius(distortion, border_radius / 400, lambda r, r_d: r_d > 1.1 * border_radius)
+    points = []
+    for x, y in image:
+        try:
+            points.append(undistort_point(distortion, x, y, max_radius))
+        except ValueError:
+            pass
+    # Calibrations often end just before the image corners. Beyond the radius limit the distortion is continued
+    # proportionally, so a few corner pixels without a ray of their own do no harm.
+    if len(points) < 0.95 * len(image):
+        raise ValueError(f'distortion {distortion} folds back inside the image: it has no inverse for '
+                         f'{1 - len(points) / len(image):.0%} of it (use a fisheye model instead)')
     xs, ys = [p[0] for p in points], [p[1] for p in points]
     margin_x, margin_y = _CLIP_MARGIN * (max(xs) - min(xs)), _CLIP_MARGIN * (max(ys) - min(ys))
-    border_radius = sqrt(max(x * x + y * y for x, y in points))
-
-    # largest radius up to which the radial part grows, at most a little beyond the image
-    def radial(r: float) -> float:
-        return distort_point(distortion[:2] + (0.0, 0.0) + distortion[4:], r, 0.0)[0]
-
-    max_radius, n_steps = 0.0, 400
-    for i in range(1, n_steps + 1):
-        r = 1.3 * border_radius * i / n_steps
-        if radial(r) - radial(r - 1.3 * border_radius / n_steps) <= 0.1 * 1.3 * border_radius / n_steps:
-            break
-        max_radius = r
-    if max_radius < border_radius:
-        raise ValueError(f'distortion {distortion} folds back inside the image (use a fisheye model instead)')
+    # the distortion is evaluated as far as it grows, at most a little beyond the image
+    limit = 1.3 * max(hypot(x, y) for x, y in points)
+    max_radius = _growing_radius(distortion, limit / 400, lambda r, _: r >= limit * (1 - 1e-9))
     return max_radius ** 2, min(xs) - margin_x, max(xs) + margin_x, min(ys) - margin_y, max(ys) + margin_y
 
 
@@ -82,18 +120,21 @@ def make_lens_shutter(
     angular_velocity: Sequence[float] = (0.0, 0.0, 0.0),
     vertical: bool = False,
     projection: str = 'jacobian',
+    mid_time: float = 0.0,
 ) -> torch.Tensor:
     """`RasterizerSettings.lens_shutter` for one image.
 
     distortion: OpenCV coefficients (k1, k2, p1, p2[, k3[, k4, k5, k6]]).
     readout_time: seconds from the first to the last column (row if `vertical`), negative if read in the
-        other direction. The view matrix holds at the middle of the readout.
-    velocity, angular_velocity: motion of the camera in its own frame at that time, per second.
+        other direction.
+    velocity, angular_velocity: motion of the camera in its own frame at the time of the view matrix, per second.
     projection: how the 2d covariance is obtained, both have exact projected positions.
         'jacobian': linearization of the full projection at the mean (one projection per primitive).
         'unscented': 7 projected sigma points as in 3DGUT, which also moves the 2d mean.
-        Primitives with a sigma point close to the camera plane or with a mean more than 15% outside of the
-        image fall back to 'jacobian', whose clipping keeps them from covering the image.
+        Primitives with a sigma point close to the camera plane, with a mean more than 15% outside of the image or
+        that move at half the speed of the readout or faster fall back to 'jacobian', whose limits keep them from
+        covering the image.
+    mid_time: middle of the readout minus the time of the view matrix, in seconds.
     """
     if projection not in ('jacobian', 'unscented'):
         raise ValueError(f"projection must be 'jacobian' or 'unscented', got {projection!r}")
@@ -105,7 +146,7 @@ def make_lens_shutter(
         distortion, int(width), int(height), float(focal_x), float(focal_y), float(center_x), float(center_y))
     # the order is the one of struct LensShutter in rasterization/include/lens_shutter.h
     return torch.tensor([
-        *distortion, *bounds, float(vertical), float(readout_time),
+        *distortion, *bounds, float(vertical), float(readout_time), float(mid_time),
         *(float(v) for v in velocity), *(float(w) for w in angular_velocity),
         _MAX_READOUT_POSITION, float(near_plane), float(projection == 'unscented'),
     ], dtype=torch.float32)
@@ -127,8 +168,8 @@ class RasterizerSettings(NamedTuple):
     proper_antialiasing: bool  # whether to use proper antialiasing
     # lens distortion and rolling shutter from `make_lens_shutter`, None = pinhole camera with a global shutter
     lens_shutter: Optional[torch.Tensor] = None
-    # world space velocity of every primitive (N, 3), None = all static. Moves them over the readout of
-    # `lens_shutter`, without effect for a global shutter. Not differentiable
+    # world space velocity of every primitive (N, 3), None = all static. Moves them between the time of `w2c`
+    # and their exposure under `lens_shutter`, without effect for a camera without one. Not differentiable
     velocities: Optional[torch.Tensor] = None
 
     def as_tuple(self) -> tuple:
@@ -181,7 +222,8 @@ class _Rasterize(torch.autograd.Function):
             w2c,
             *rasterizer_settings.as_tuple()[1:],
         )
-        ctx.rasterizer_settings = rasterizer_settings
+        # the velocities are saved like the other inputs, which detects changes in place before the backward pass
+        ctx.rasterizer_settings = rasterizer_settings._replace(velocities=None)
         ctx.buffer_state = (n_instances, n_buckets, instance_primitive_indices_selector)
         ctx.save_for_backward(
             image,
@@ -195,6 +237,7 @@ class _Rasterize(torch.autograd.Function):
             tile_buffers,
             instance_buffers,
             bucket_buffers,
+            rasterizer_settings.velocities,
             w2c,
         )
         ctx.densification_info = densification_info
@@ -220,7 +263,7 @@ class _Rasterize(torch.autograd.Function):
             grad_alpha = torch.zeros_like(grad_image[:1])
         if grad_depth is None:
             grad_depth = torch.zeros_like(grad_image[:1])
-        *saved, w2c = ctx.saved_tensors
+        *saved, velocities, w2c = ctx.saved_tensors
         compute_w2c_grad = ctx.needs_input_grad[7]
         (
             grad_means, grad_scales, grad_rotations, grad_opacities,
@@ -234,7 +277,7 @@ class _Rasterize(torch.autograd.Function):
             # w2c sits in its usual positional slot (first as_tuple() entry);
             # compute_w2c_grad is appended after buffer_state
             w2c,
-            *ctx.rasterizer_settings.as_tuple()[1:],
+            *ctx.rasterizer_settings._replace(velocities=velocities).as_tuple()[1:],
             *ctx.buffer_state,
             compute_w2c_grad,
         )

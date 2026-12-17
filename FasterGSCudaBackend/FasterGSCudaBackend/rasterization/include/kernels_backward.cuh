@@ -371,7 +371,7 @@ namespace faster_gs::rasterization::kernels::backward {
             const float dL_dmean_cam[3] = {dL_dmean3d_cam_ref.x, dL_dmean3d_cam_ref.y, dL_dmean3d_cam_ref.z};
             float3 mean3d_exposed = mean3d; // a moving primitive where it is at its exposure time
             if constexpr (lens_enabled) {
-                if (velocities != nullptr) mean3d_exposed += (projection.n * lens.readout_time) * velocities[primitive_idx];
+                if (velocities != nullptr) mean3d_exposed += (projection.n * lens.readout_time + lens.mid_time) * velocities[primitive_idx];
             }
             const float mean_hom[4] = {mean3d_exposed.x, mean3d_exposed.y, mean3d_exposed.z, 1.0f};
             const bool finite =

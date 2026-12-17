@@ -1,5 +1,6 @@
 #include <torch/extension.h>
 #include "rasterization_api.h"
+#include "lens_shutter.h"
 #include "adam.h"
 #include "filter3d.h"
 #include "densification_api.h"
@@ -10,6 +11,7 @@ namespace filter3d_api = faster_gs::filter3d;
 namespace densification_api = faster_gs::densification;
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.attr("LENS_SHUTTER_VERSION") = py::int_(rasterization_api::lens_shutter_version);
     m.def("forward", &rasterization_api::forward_wrapper);
     m.def("backward", &rasterization_api::backward_wrapper);
     m.def("inference", &rasterization_api::inference_wrapper);

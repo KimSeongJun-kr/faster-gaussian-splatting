@@ -41,6 +41,7 @@ if ENABLE_NVCC_LINEINFO:
 extension = CUDAExtension(
     name=f'{extension_name}._C',
     sources=sources,
+    depends=[str(p) for p in sorted(extension_root.rglob('*')) if p.suffix in ('.h', '.cuh')],  # rebuild when they change
     include_dirs=include_dirs,
     extra_compile_args={
         'cxx': cxx_flags,
