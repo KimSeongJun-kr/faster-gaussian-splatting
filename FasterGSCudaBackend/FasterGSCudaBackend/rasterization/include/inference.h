@@ -34,6 +34,7 @@ namespace faster_gs::rasterization {
         const float far_plane,
         const bool proper_antialiasing,
         const LensShutter* lens_shutter,
+        const float3* velocities,
         const bool to_chw,
         const bool clamp_output);
 

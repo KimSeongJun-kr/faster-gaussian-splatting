@@ -46,7 +46,8 @@ namespace faster_gs::rasterization::kernels::backward {
         const float center_x,
         const float center_y,
         const bool proper_antialiasing,
-        const LensShutter lens)
+        const LensShutter lens_shutter,
+        const float3* __restrict__ velocities)
     {
         constexpr bool lens_enabled = projection_mode != Projection::pinhole;
         constexpr uint warp_size = 32;
@@ -95,8 +96,10 @@ namespace faster_gs::rasterization::kernels::backward {
         if (!active) return;
 
         float4 w2c_r3 = w2c[2];
+        LensShutter lens; // as seen by this primitive, only set and read if lens_enabled
         LensProjection projection; // only set and read if lens_enabled
         if constexpr (lens_enabled) {
+            lens = relative_to_primitive(lens_shutter, w2c, velocities, primitive_idx);
             projection = project_with_lens_shutter(lens, w2c, mean3d, width, height, focal_x, focal_y, center_x, center_y);
             w2c_r3 = projection.w2c_r3;
         }
@@ -365,7 +368,11 @@ namespace faster_gs::rasterization::kernels::backward {
         // instead of leaving the reduction.
         if (grad_w2c != nullptr) {
             const float dL_dmean_cam[3] = {dL_dmean3d_cam_ref.x, dL_dmean3d_cam_ref.y, dL_dmean3d_cam_ref.z};
-            const float mean_hom[4] = {mean3d.x, mean3d.y, mean3d.z, 1.0f};
+            float3 mean3d_exposed = mean3d; // a moving primitive where it is at its exposure time
+            if constexpr (lens_enabled) {
+                if (velocities != nullptr) mean3d_exposed += (projection.n * lens.readout_time) * velocities[primitive_idx];
+            }
+            const float mean_hom[4] = {mean3d_exposed.x, mean3d_exposed.y, mean3d_exposed.z, 1.0f};
             const bool finite =
                 isfinite(dL_dmean_cam[0]) && isfinite(dL_dmean_cam[1]) && isfinite(dL_dmean_cam[2]) &&
                 isfinite(mean3d.x) && isfinite(mean3d.y) && isfinite(mean3d.z);

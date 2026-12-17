@@ -9,6 +9,7 @@ from FasterGSCudaBackend import _C
 
 
 _NO_LENS_SHUTTER = torch.empty(0)
+_NO_VELOCITIES = torch.empty(0)
 _CLIP_MARGIN = 0.15  # of the image size, as for the pinhole camera
 _MAX_READOUT_POSITION = 0.5 + _CLIP_MARGIN
 
@@ -126,6 +127,9 @@ class RasterizerSettings(NamedTuple):
     proper_antialiasing: bool  # whether to use proper antialiasing
     # lens distortion and rolling shutter from `make_lens_shutter`, None = pinhole camera with a global shutter
     lens_shutter: Optional[torch.Tensor] = None
+    # world space velocity of every primitive (N, 3), None = all static. Moves them over the readout of
+    # `lens_shutter`, without effect for a global shutter. Not differentiable
+    velocities: Optional[torch.Tensor] = None
 
     def as_tuple(self) -> tuple:
         return (
@@ -143,6 +147,7 @@ class RasterizerSettings(NamedTuple):
             self.far_plane,
             self.proper_antialiasing,
             _NO_LENS_SHUTTER if self.lens_shutter is None else self.lens_shutter,
+            _NO_VELOCITIES if self.velocities is None else self.velocities,
         )
 
 

@@ -38,7 +38,8 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
     const float near_plane,
     const float far_plane,
     const bool proper_antialiasing,
-    const LensShutter* lens_shutter)
+    const LensShutter* lens_shutter,
+    const float3* velocities)
 {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const dim3 block(config::tile_width, config::tile_height, 1);
@@ -99,7 +100,8 @@ std::tuple<int, int, int> faster_gs::rasterization::forward(
         near_plane,
         far_plane,
         proper_antialiasing,
-        lens_shutter != nullptr ? *lens_shutter : LensShutter{}
+        lens_shutter != nullptr ? *lens_shutter : LensShutter{},
+        velocities
     );
     CHECK_CUDA(config::debug, "preprocess")
 

@@ -48,7 +48,8 @@ void faster_gs::rasterization::backward(
     const float center_x,
     const float center_y,
     const bool proper_antialiasing,
-    const LensShutter* lens_shutter)
+    const LensShutter* lens_shutter,
+    const float3* velocities)
 {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const int n_tiles = grid.x * grid.y;
@@ -147,7 +148,8 @@ void faster_gs::rasterization::backward(
         center_x,
         center_y,
         proper_antialiasing,
-        lens_shutter != nullptr ? *lens_shutter : LensShutter{}
+        lens_shutter != nullptr ? *lens_shutter : LensShutter{},
+        velocities
     );
     CHECK_CUDA(config::debug, "preprocess_backward")
 

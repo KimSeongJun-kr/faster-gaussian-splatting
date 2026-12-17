@@ -49,6 +49,7 @@ namespace faster_gs::rasterization {
         const float center_x,
         const float center_y,
         const bool proper_antialiasing,
-        const LensShutter* lens_shutter);
+        const LensShutter* lens_shutter,
+        const float3* velocities);
 
 }

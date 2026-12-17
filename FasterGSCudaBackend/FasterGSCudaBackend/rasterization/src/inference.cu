@@ -35,6 +35,7 @@ void faster_gs::rasterization::inference(
     const float far_plane,
     const bool proper_antialiasing,
     const LensShutter* lens_shutter,
+    const float3* velocities,
     const bool to_chw,
     const bool clamp_output)
 {
@@ -96,7 +97,8 @@ void faster_gs::rasterization::inference(
         near_plane,
         far_plane,
         proper_antialiasing,
-        lens_shutter != nullptr ? *lens_shutter : LensShutter{}
+        lens_shutter != nullptr ? *lens_shutter : LensShutter{},
+        velocities
     );
     CHECK_CUDA(config::debug, "preprocess")
 

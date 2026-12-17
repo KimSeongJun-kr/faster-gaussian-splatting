@@ -24,6 +24,17 @@ namespace {
         return reinterpret_cast<const LensShutter*>(lens_shutter.data_ptr<float>());
     }
 
+    // world space velocity of every primitive, or empty if all are static. Only read if there is a LensShutter
+    const float3* velocities_ptr(const torch::Tensor& velocities, const int n_primitives) {
+        if (velocities.numel() == 0) return nullptr;
+        TORCH_CHECK(
+            velocities.device().is_cuda() && velocities.scalar_type() == torch::kFloat && velocities.is_contiguous() &&
+            velocities.dim() == 2 && velocities.size(0) == n_primitives && velocities.size(1) == 3,
+            "velocities must be a contiguous CUDA float tensor of shape (", n_primitives, ", 3)"
+        );
+        return reinterpret_cast<const float3*>(velocities.data_ptr<float>());
+    }
+
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int, int, int>
@@ -47,7 +58,8 @@ faster_gs::rasterization::forward_wrapper(
     const float near_plane,
     const float far_plane,
     const bool proper_antialiasing,
-    const torch::Tensor& lens_shutter)
+    const torch::Tensor& lens_shutter,
+    const torch::Tensor& velocities)
 {
     // all optimizable tensors must be passed as contiguous CUDA float tensors
     CHECK_INPUT(config::debug, means, "means");
@@ -107,7 +119,8 @@ faster_gs::rasterization::forward_wrapper(
         near_plane,
         far_plane,
         proper_antialiasing,
-        lens_shutter_ptr(lens_shutter)
+        lens_shutter_ptr(lens_shutter),
+        velocities_ptr(velocities, n_primitives)
     );
 
     return {
@@ -148,6 +161,7 @@ faster_gs::rasterization::backward_wrapper(
     const float far_plane,
     const bool proper_antialiasing,
     const torch::Tensor& lens_shutter,
+    const torch::Tensor& velocities,
     const int n_instances,
     const int n_buckets,
     const int instance_primitive_indices_selector,
@@ -221,7 +235,8 @@ faster_gs::rasterization::backward_wrapper(
         center_x,
         center_y,
         proper_antialiasing,
-        lens_shutter_ptr(lens_shutter)
+        lens_shutter_ptr(lens_shutter),
+        velocities_ptr(velocities, n_primitives)
     );
 
     return {grad_means, grad_scales, grad_rotations, grad_opacities, grad_sh_coefficients_0, grad_sh_coefficients_rest, grad_w2c};
@@ -249,6 +264,7 @@ faster_gs::rasterization::inference_wrapper(
     const float far_plane,
     const bool proper_antialiasing,
     const torch::Tensor& lens_shutter,
+    const torch::Tensor& velocities,
     const bool to_chw,
     const bool clamp_output)
 {
@@ -291,6 +307,7 @@ faster_gs::rasterization::inference_wrapper(
         far_plane,
         proper_antialiasing,
         lens_shutter_ptr(lens_shutter),
+        velocities_ptr(velocities, n_primitives),
         to_chw,
         clamp_output
     );
@@ -320,7 +337,8 @@ faster_gs::rasterization::pruning_scores_wrapper(
     const float near_plane,
     const float far_plane,
     const bool proper_antialiasing,
-    const torch::Tensor& lens_shutter)
+    const torch::Tensor& lens_shutter,
+    const torch::Tensor& velocities)
 {
     const int n_primitives = means.size(0);
     const int total_sh_bases = sh_coefficients_rest.size(1);
@@ -358,6 +376,7 @@ faster_gs::rasterization::pruning_scores_wrapper(
         near_plane,
         far_plane,
         proper_antialiasing,
-        lens_shutter_ptr(lens_shutter)
+        lens_shutter_ptr(lens_shutter),
+        velocities_ptr(velocities, n_primitives)
     );
 }

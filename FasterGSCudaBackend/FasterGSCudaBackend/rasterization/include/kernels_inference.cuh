@@ -45,7 +45,8 @@ namespace faster_gs::rasterization::kernels::inference {
         const float near_plane,
         const float far_plane,
         const bool proper_antialiasing,
-        const LensShutter lens)
+        const LensShutter lens_shutter,
+        const float3* __restrict__ velocities)
     {
         constexpr bool lens_enabled = projection_mode != Projection::pinhole;
         constexpr uint warp_size = 32;
@@ -65,8 +66,10 @@ namespace faster_gs::rasterization::kernels::inference {
 
         // z culling
         float4 w2c_r3 = w2c[2];
+        LensShutter lens; // as seen by this primitive, only set and read if lens_enabled
         LensProjection projection; // only set and read if lens_enabled
         if constexpr (lens_enabled) {
+            lens = relative_to_primitive(lens_shutter, w2c, velocities, primitive_idx);
             projection = project_with_lens_shutter(lens, w2c, mean3d, width, height, focal_x, focal_y, center_x, center_y);
             w2c_r3 = projection.w2c_r3;
         }

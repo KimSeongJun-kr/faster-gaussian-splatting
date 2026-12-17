@@ -38,7 +38,8 @@ namespace faster_gs::rasterization {
         const float near_plane,
         const float far_plane,
         const bool proper_antialiasing,
-        const LensShutter* lens_shutter);
+        const LensShutter* lens_shutter,
+        const float3* velocities);
 
     template <typename KeyT>
     void diff_rasterize(

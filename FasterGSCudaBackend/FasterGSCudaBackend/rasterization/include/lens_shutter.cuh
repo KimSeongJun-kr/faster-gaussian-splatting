@@ -28,6 +28,19 @@ namespace faster_gs::rasterization::kernels {
         return row.x * v.x + row.y * v.y + row.z * v.z + row.w;
     }
 
+    // Over the readout, a primitive with the world space velocity u moves relative to the camera like a static
+    // one in front of a camera with the velocity v - W * u. `velocities` is nullptr if all primitives are static.
+    __device__ inline LensShutter relative_to_primitive(
+        LensShutter lens, const float4* w2c, const float3* velocities, const uint primitive_idx)
+    {
+        if (velocities == nullptr) return lens;
+        const float3 u = velocities[primitive_idx];
+        lens.vx -= w2c[0].x * u.x + w2c[0].y * u.y + w2c[0].z * u.z;
+        lens.vy -= w2c[1].x * u.x + w2c[1].y * u.y + w2c[1].z * u.z;
+        lens.vz -= w2c[2].x * u.x + w2c[2].y * u.y + w2c[2].z * u.z;
+        return lens;
+    }
+
     // Second derivatives of the distortion. Its jacobian is symmetric, so 4 numbers cover both components:
     // (d x_d / dx dx, d x_d / dx dy = d y_d / dx dx, d x_d / dy dy = d y_d / dx dy, d y_d / dy dy).
     // Beyond the radius limit, outside the image, the change of the jacobian is neglected.
