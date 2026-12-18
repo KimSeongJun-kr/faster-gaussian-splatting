@@ -13,7 +13,7 @@ namespace faster_gs::rasterization {
     // `make_lens_shutter` in torch_bindings/rasterization.py; keep them in sync.
     // Raise the version with every change of the layout or of the projection, so that
     // callers can refuse an outdated build. Builds without the number are from before 2026-12-18.
-    constexpr int lens_shutter_version = 1;
+    constexpr int lens_shutter_version = 2;
     struct LensShutter {
         // distortion: radial (1 + k1 r^2 + k2 r^4 + k3 r^6) / (1 + k4 r^2 + k5 r^4 + k6 r^6), tangential p1, p2
         float k1, k2, p1, p2, k3, k4, k5, k6;

@@ -110,7 +110,7 @@ namespace faster_gs::rasterization::kernels {
     }
 
     // n_start is the initial guess of the readout position
-    template <int n_newton_steps = 4>
+    template <int n_newton_steps = 6>
     __device__ inline LensProjection project_with_lens_shutter(
         const LensShutter& lens,
         const float4* w2c,
