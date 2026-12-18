@@ -279,7 +279,7 @@ namespace faster_gs::rasterization::kernels {
     // Here the covariance is what gets blended, so the cases in which the projection is far from linear
     // over the extent of a primitive are left to the (clipped) jacobian, or single primitives cover the image:
     // means outside of the clipping bounds, sigma points close to the camera plane or never exposed, and
-    // primitives that move over the image at half the speed of the readout or faster.
+    // primitives that move over the image along with the readout at half its speed or faster.
     constexpr float max_unscented_shear = 2.0f;
     constexpr float min_sigma_point_relative_depth = 0.2f;
     constexpr float sigma_point_spread = 1.73205080757f;

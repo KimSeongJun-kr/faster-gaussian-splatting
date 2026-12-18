@@ -132,7 +132,7 @@ def make_lens_shutter(
         'jacobian': linearization of the full projection at the mean (one projection per primitive).
         'unscented': 7 projected sigma points as in 3DGUT, which also moves the 2d mean.
         Primitives with a sigma point close to the camera plane, with a mean more than 15% outside of the image or
-        that move at half the speed of the readout or faster fall back to 'jacobian', whose limits keep them from
+        that move along with the readout at half its speed or faster fall back to 'jacobian', whose limits keep them from
         covering the image.
     mid_time: middle of the readout minus the time of the view matrix, in seconds.
     """
